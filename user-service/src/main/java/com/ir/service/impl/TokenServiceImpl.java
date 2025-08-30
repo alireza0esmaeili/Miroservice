@@ -1,0 +1,220 @@
+package com.ir.service.impl;
+
+import com.ir.config.TokenConfigurationParameter;
+import com.ir.model.user.Token;
+import com.ir.model.user.enums.TokenClaims;
+import com.ir.model.user.enums.TokenType;
+import com.ir.model.user.enums.UserType;
+import com.ir.service.InvalidTokenService;
+import com.ir.service.TokenService;
+import io.jsonwebtoken.*;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang.time.DateUtils;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class TokenServiceImpl implements TokenService {
+
+
+    private final TokenConfigurationParameter tokenConfigurationParameter;
+
+    private final InvalidTokenService invalidTokenService;
+
+
+    @Override
+    public Token generateToken(Map<String, Object> claims) {
+
+        final long currentTimeMillis = System.currentTimeMillis();
+
+        final Date tokenIssuedAt = new Date(currentTimeMillis);
+
+        final Date accessTokenExpiresAt = DateUtils.addMinutes(
+                new Date(currentTimeMillis),
+                tokenConfigurationParameter.getAccessTokenExpireMinute()
+        );
+
+        final String accessToken = Jwts.builder()
+                .header()
+                .type(TokenType.BEARER.getValue())
+                .and()
+                .id(UUID.randomUUID().toString())
+                .issuedAt(tokenIssuedAt)
+                .expiration(accessTokenExpiresAt)
+                .signWith(tokenConfigurationParameter.getPrivateKey())
+                .claims(claims)
+                .compact();
+
+        final Date refreshTokenExpiresAt = DateUtils.addDays(
+                new Date(currentTimeMillis),
+                tokenConfigurationParameter.getRefreshTokenExpireDay()
+        );
+
+        final String refreshToken = Jwts.builder()
+                .header()
+                .type(TokenType.BEARER.getValue())
+                .and()
+                .id(UUID.randomUUID().toString())
+                .issuedAt(tokenIssuedAt)
+                .expiration(refreshTokenExpiresAt)
+                .signWith(tokenConfigurationParameter.getPrivateKey())
+                .claim(TokenClaims.USER_ID.getValue(), claims.get(TokenClaims.USER_ID.getValue()))
+                .compact();
+
+
+        return Token.builder()
+                .accessToken(accessToken)
+                .accessTokenExpiresAt(accessTokenExpiresAt.toInstant().getEpochSecond())
+                .refreshToken(refreshToken)
+                .build();
+
+    }
+
+    @Override
+    public Token generateToken(Map<String, Object> claims, String refreshToken) {
+
+        final Long currentTimeMillis = System.currentTimeMillis();
+
+        final String refreshTokenId = this.getId(refreshToken);
+
+        invalidTokenService.checkForInvalidityOfToken(refreshTokenId);
+
+        final Date accessTokenIssuedAt = new Date(currentTimeMillis);
+
+        final Date accessTokenExpiresAt = DateUtils.addMinutes(
+                new Date(currentTimeMillis),
+                tokenConfigurationParameter.getAccessTokenExpireMinute()
+        );
+
+        final String accessToken = Jwts.builder()
+                .header()
+                .type(TokenType.BEARER.getValue())
+                .and()
+                .id(UUID.randomUUID().toString())
+                .issuedAt(accessTokenIssuedAt)
+                .expiration(accessTokenExpiresAt)
+                .signWith(tokenConfigurationParameter.getPrivateKey())
+                .claims(claims)
+                .compact();
+
+
+        return Token.builder()
+                .accessToken(accessToken)
+                .accessTokenExpiresAt(accessTokenExpiresAt.toInstant().getEpochSecond())
+                .refreshToken(refreshToken)
+                .build();
+
+
+    }
+
+    @Override
+    public UsernamePasswordAuthenticationToken getAuthentication(String token) {
+
+
+        final Jws<Claims> claimsJws = Jwts.parser()
+                .verifyWith(tokenConfigurationParameter.getPublicKey())
+                .build()
+                .parseSignedClaims(token);
+
+        final JwsHeader jwsHeader = claimsJws.getHeader();
+        final Claims payload = claimsJws.getPayload();
+
+        final Jwt jwt = new org.springframework.security.oauth2.jwt.Jwt(
+                token,
+                payload.getIssuedAt().toInstant(),
+                payload.getExpiration().toInstant(),
+                Map.of(
+                        TokenClaims.TYP.getValue(), jwsHeader.getType(),
+                        TokenClaims.ALGORITHM.getValue(), jwsHeader.getAlgorithm()
+                ),
+                payload
+        );
+
+        final UserType userType = UserType.valueOf(payload.get(TokenClaims.USER_TYPE.getValue()).toString());
+
+        final List<SimpleGrantedAuthority> authorities = new ArrayList<>();
+        authorities.add(new SimpleGrantedAuthority(userType.name()));
+
+        return UsernamePasswordAuthenticationToken
+                .authenticated(jwt, null, authorities);
+
+    }
+
+    @Override
+    public void verifyAndValidate(String jwt) {
+
+        try {
+            Jws<Claims> claimsJws = Jwts.parser()
+                    .verifyWith(tokenConfigurationParameter.getPublicKey())
+                    .build()
+                    .parseSignedClaims(jwt);
+
+            // Log the claims for debugging purposes
+            Claims claims = claimsJws.getPayload();
+            log.info("Token claims: {}", claims);
+
+            // Additional checks (e.g., expiration, issuer, etc.)
+            if (claims.getExpiration().before(new Date())) {
+                throw new JwtException("Token has expired");
+            }
+
+            log.info("Token is valid");
+
+        } catch (ExpiredJwtException e) {
+            log.error("Token has expired", e);
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Token has expired", e);
+        } catch (JwtException e) {
+            log.error("Invalid JWT token", e);
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid JWT token", e);
+        } catch (Exception e) {
+            log.error("Error validating token", e);
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Error validating token", e);
+        }
+
+    }
+
+    @Override
+    public void verifyAndValidate(Set<String> jwts) {
+
+        jwts.forEach(this::verifyAndValidate);
+    }
+
+    @Override
+    public Jws<Claims> getClaims(String jwt) {
+
+        return Jwts.parser()
+                .verifyWith(tokenConfigurationParameter.getPublicKey())
+                .build()
+                .parseSignedClaims(jwt);
+    }
+
+    @Override
+    public Claims getPayload(String jwt) {
+
+        return Jwts.parser()
+                .verifyWith(tokenConfigurationParameter.getPublicKey())
+                .build()
+                .parseSignedClaims(jwt)
+                .getPayload();
+    }
+
+    @Override
+    public String getId(String jwt) {
+
+        return Jwts.parser()
+                .verifyWith(tokenConfigurationParameter.getPublicKey())
+                .build()
+                .parseSignedClaims(jwt)
+                .getPayload()
+                .getId();
+    }
+}
